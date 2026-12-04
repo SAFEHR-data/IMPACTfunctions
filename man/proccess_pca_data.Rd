@@ -9,7 +9,8 @@ proccess_pca_data(
   threshold_reset = 0.5,
   threshold_cumulative = 0.9,
   verbose = TRUE,
-  diagnostics = FALSE
+  diagnostics = FALSE,
+  bolus_candidates = pca_bolus_candidates_default
 )
 }
 \arguments{
@@ -22,11 +23,28 @@ proccess_pca_data(
 \item{verbose}{Logical. Print progress messages.}
 
 \item{diagnostics}{Logical. Return list for diagnostic dashboard instead of results.}
+
+\item{bolus_candidates}{A data frame with columns \code{simple_generic_name} and
+\code{mg_per_dose_candidate} (in \strong{mg}, for every drug). For each admission the
+PCA bolus size is chosen from these candidates by least squares against the
+mg (or volume-derived mg) curve, and the cumulative dose count is
+multiplied by it. The default is morphine 0.5, 1 or 2 mg; fentanyl 0.02 or
+0.04 mg (20 or 40 mcg); oxycodone 0.5, 1, 1.5 or 2 mg. Dose counts for a
+drug that has no candidates, or for an admission with neither an mg nor a
+volume row to fit against, are not used (with a warning).}
 }
 \value{
 If \code{diagnostics = FALSE}: data frame with cumulative PCA usage and binned totals by admission and hour and drug. All values are given in milligram (mg) regardless of drug.
+The \code{delivery} column is \code{"PCA"} or \code{"NCA"}; NCA rows have the same columns, so summing \code{binned_value} or \code{binned_value_ome} per admission includes both.
 If \code{diagnostics = TRUE}: list containing processed flowsheet data and results.
 }
 \description{
 Clean, classify, and interpolate PCA flowsheet data.
+}
+\details{
+Nurse-controlled analgesia (NCA) rows (\code{flowsheet_type} \code{"amount_given_nca"},
+or the older labels \code{"doses_given_nca"} / \code{"dose_given_nca"}) hold the amount
+delivered in each charting hour (fentanyl in mcg, other drugs in mg). They
+are not cumulative counters, so they are summed per hour, converted to mg,
+and returned as separate rows with \code{delivery = "NCA"}.
 }

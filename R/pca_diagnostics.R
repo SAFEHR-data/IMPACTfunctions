@@ -99,7 +99,8 @@ pca_diagnostics <- function(diagnotic_return) {
       plot_2 <- ggplot(df_results, aes(x = recorded_date)) +
         geom_col(aes(y = binned_value * coeff, fill = "Hourly (binned_dose)"), alpha = 0.5) +
        # geom_line(aes(y = cumulative_sum, color = "Cumulative (sum)")) +
-        geom_line(aes(y = cumulative_sum, color = "Median (value)"), linetype = 2, colour = 'black') +
+        geom_line(aes(y = cumulative_sum, color = "Median (value)",
+                      group = interaction(simple_generic_name, delivery)), linetype = 2, colour = 'black') +
         geom_line(
           data = df_flowsheet,
           aes(y = cumulative_value, color = flowsheet_type, group = flowsheet_type)

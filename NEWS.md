@@ -1,4 +1,4 @@
-# IMPACTfunctions 0.2.0.9001
+# IMPACTfunctions 0.2.0.9002
 
 ## Breaking changes
 
@@ -6,6 +6,25 @@
   calls written for 0.2.0 need updating.
 * `calculate_flowsheet_feature(feature = "list_values")` now returns a single
   `"|"`-separated string per link column instead of a list-column.
+
+## PCA data
+
+* `proccess_pca_data()` bug fixes (reported from UCLH use):
+  * The cumulative dose count is now multiplied by the fitted bolus size to
+    give mg. It was divided, which gave wrong totals for any bolus other than
+    1 mg (#107).
+  * The bolus candidates are in mg for every drug: fentanyl is now 0.02 / 0.04
+    mg (it was 25 / 50, mcg values compared with mg), and oxycodone (0.5, 1,
+    1.5, 2 mg) is added. New argument `bolus_candidates` lets sites supply
+    their own (#108).
+  * The bolus size is fitted against `volume_given` when there is no
+    `mg_given` row. With neither, the dose count is left out with a warning;
+    previously the first candidate (0.5 mg for morphine) was used silently
+    (#109).
+  * Nurse-controlled analgesia (NCA) rows, previously dropped, are now treated
+    as the amount given in each hour and returned with the new column
+    `delivery = "NCA"` (PCA rows have `delivery = "PCA"`). Admissions with NCA
+    rows only are also handled (#110).
 
 ## Flowsheet data
 

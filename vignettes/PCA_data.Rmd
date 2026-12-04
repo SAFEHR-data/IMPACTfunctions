@@ -102,11 +102,21 @@ per admission, drug and hour. It uses the three flowsheet types that measure use
    The most common style is then applied to the whole record.
 5. **Converts everything to a running total**, adding up incremental values and
    allowing for resets.
-6. **Estimates the dose per press** by comparing `mg_given` with `doses_given`,
-   so the press count can also be turned into milligrams.
+6. **Estimates the dose per press** by comparing `doses_given` with `mg_given`
+   (or with `volume_given` when there is no `mg_given` row), choosing from the
+   candidates in `bolus_candidates`, then multiplies the press count by it to
+   give milligrams. The default candidates are morphine 0.5, 1 or 2 mg;
+   fentanyl 20 or 40 micrograms; oxycodone 0.5, 1, 1.5 or 2 mg. Pass your own
+   table if your site uses other bolus sizes. If no dose per press can be
+   estimated, the press count is left out, with a warning.
 7. **Takes the median** of the three running totals at each time point, fills
    hourly gaps by straight-line interpolation, and works out the amount used in
    each hour.
+
+Nurse-controlled analgesia (NCA) rows are handled separately. They record the
+amount given in each charting hour (fentanyl in micrograms, other drugs in mg)
+rather than a running total, so they are summed per hour, converted to mg and
+returned as their own rows with `delivery = "NCA"`.
 
 ```{r}
 pca_hourly <- proccess_pca_data(pca_data)
@@ -117,6 +127,7 @@ It returns one row per admission, drug and hour:
 | Column | Meaning |
 |---|---|
 | `admission_csn`, `simple_generic_name`, `recorded_date` | The admission, drug and hour |
+| `delivery` | `"PCA"` or `"NCA"` (nurse-controlled analgesia) |
 | `cumulative_sum` | Total mg used so far |
 | `binned_value` | mg used in that hour |
 | `equivelence` | The drug's intravenous morphine-equivalence factor |

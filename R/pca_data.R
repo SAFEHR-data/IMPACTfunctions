@@ -98,8 +98,24 @@ fetch_pca_data <- function(dataset,
 #' @param threshold_cumulative Numeric. Proportion threshold to classify documentation type (default 0.9).
 #' @param verbose Logical. Print progress messages.
 #' @param diagnostics Logical. Return list for diagnostic dashboard instead of results.
+#' @param bolus_candidates A data frame with columns `simple_generic_name` and
+#'   `mg_per_dose_candidate` (in **mg**, for every drug). For each admission the
+#'   PCA bolus size is chosen from these candidates by least squares against the
+#'   mg (or volume-derived mg) curve, and the cumulative dose count is
+#'   multiplied by it. The default is morphine 0.5, 1 or 2 mg; fentanyl 0.02 or
+#'   0.04 mg (20 or 40 mcg); oxycodone 0.5, 1, 1.5 or 2 mg. Dose counts for a
+#'   drug that has no candidates, or for an admission with neither an mg nor a
+#'   volume row to fit against, are not used (with a warning).
+#'
+#' @details
+#' Nurse-controlled analgesia (NCA) rows (`flowsheet_type` `"amount_given_nca"`,
+#' or the older labels `"doses_given_nca"` / `"dose_given_nca"`) hold the amount
+#' delivered in each charting hour (fentanyl in mcg, other drugs in mg). They
+#' are not cumulative counters, so they are summed per hour, converted to mg,
+#' and returned as separate rows with `delivery = "NCA"`.
 #'
 #' @return If \code{diagnostics = FALSE}: data frame with cumulative PCA usage and binned totals by admission and hour and drug. All values are given in milligram (mg) regardless of drug.
+#'   The `delivery` column is `"PCA"` or `"NCA"`; NCA rows have the same columns, so summing `binned_value` or `binned_value_ome` per admission includes both.
 #'   If \code{diagnostics = TRUE}: list containing processed flowsheet data and results.
 #'
 #' @importFrom zoo na.approx
@@ -108,7 +124,8 @@ proccess_pca_data <- function(pca_data,
                               threshold_reset = 0.5, # a drop of x percentage will trigger a reset
                               threshold_cumulative = 0.9, # What percentage of data points should be positive or neutral to consider the documentation type as cumulative
                               verbose = TRUE,
-                              diagnostics = FALSE ){
+                              diagnostics = FALSE,
+                              bolus_candidates = pca_bolus_candidates_default){
 
 
   if(verbose){
@@ -124,6 +141,13 @@ proccess_pca_data <- function(pca_data,
     slice_max(first_documented_date, n= 1, with_ties = FALSE) %>%
     arrange(admission_csn, recorded_date)
 
+  ## Nurse-controlled analgesia (NCA) rows hold the amount given in each
+  ## charting hour, not a cumulative counter. Take them out here so they skip
+  ## the reset/cumulative logic below, and handle them in pca_nca_hourly().
+  nca_df <- flowsheet_df %>%
+    ungroup() %>%
+    filter(flowsheet_type %in% pca_nca_types, !is.na(value), value > 0)
+
   ## Convert the volume given to mg given for direct comparison
   flowsheet_df <- flowsheet_df %>%
     mutate(
@@ -135,6 +159,18 @@ proccess_pca_data <- function(pca_data,
 
 
   flowsheet_df <- flowsheet_df %>% filter(flowsheet_type %in% c("doses_given","mg_given", "volume_given" ))
+
+  ## Admissions with NCA rows only: nothing for the PCA steps below to do.
+  if(nrow(flowsheet_df) == 0){
+    result <- pca_add_ome(pca_nca_hourly(nca_df))
+    if(verbose){cli::cli_progress_done()}
+    if(diagnostics){
+      cli::cli_alert_warning("Returning the list for diagnostics. Use in {.fn pca_diagnostics} only.")
+      return(list(flowsheet_df, result))
+    }
+    cli::cli_alert_success("Returning pca_dataset")
+    return(result)
+  }
 
   if(verbose){
     cli::cli_progress_done()
@@ -250,14 +286,11 @@ proccess_pca_data <- function(pca_data,
     # The volume and mg_given are already corrected at an earlier step
 
 
-      candidate_lookup <- tibble::tribble(
-        ~simple_generic_name, ~mg_per_dose_candidate,
-        "morphine sulfate",  0.5,
-        "morphine sulfate",  1,
-        "morphine sulfate",  2,
-        "fentanyl",  25,
-        "fentanyl",  50
-      )
+      if(!all(c("simple_generic_name", "mg_per_dose_candidate") %in% names(bolus_candidates))){
+        cli::cli_abort("{.arg bolus_candidates} must have the columns {.val simple_generic_name} and {.val mg_per_dose_candidate}.")
+      }
+      candidate_lookup <- bolus_candidates %>%
+        select(simple_generic_name, mg_per_dose_candidate)
 
       # There are some flowsheet types (eg "doses_given" that can be recorded with the same medication but on different flowsheets.
       #Pick the "most common" flowsheet to source this data. )
@@ -279,15 +312,23 @@ proccess_pca_data <- function(pca_data,
           values_from = cumulative_value
         )
 
+      # Fit the bolus size against the mg curve, or the volume curve (already
+      # converted to mg) where there is no mg row. With neither, no bolus size
+      # is fitted (previously the first candidate was taken silently).
+      for(col in c("doses_given", "mg_given", "volume_given")){
+        if(!col %in% names(flowsheet_wide)){flowsheet_wide[[col]] <- NA_real_}
+      }
+
       increments <- flowsheet_wide %>%
         arrange(admission_csn, recorded_date) %>%
         group_by(admission_csn, simple_generic_name) %>%
         mutate(
+          mg_total       = coalesce(mg_given, volume_given),
           dose_increment = doses_given - lag(doses_given),
-          mg_increment   = mg_given - lag(mg_given)
+          mg_increment   = mg_total - lag(mg_total)
         ) %>%
         ungroup() %>%
-        filter(!is.na(dose_increment), dose_increment > 0)
+        filter(!is.na(dose_increment), dose_increment > 0, !is.na(mg_increment))
 
       increments <- increments %>%
         inner_join(candidate_lookup, by = "simple_generic_name", relationship = "many-to-many") %>%
@@ -301,11 +342,19 @@ proccess_pca_data <- function(pca_data,
         select(admission_csn, simple_generic_name, mg_per_dose)
 
       flowsheet_df <- flowsheet_df %>%
-      left_join(increments)
+      left_join(increments, by = c("admission_csn", "simple_generic_name"))
 
+      no_bolus <- flowsheet_df %>%
+        filter(flowsheet_type == "doses_given", !is.na(value), is.na(mg_per_dose)) %>%
+        distinct(admission_csn, simple_generic_name)
+      if(nrow(no_bolus) > 0){
+        cli::cli_alert_warning("No PCA bolus size could be fitted for {.val {nrow(no_bolus)}} admission/drug pair{?s} (drug{?s}: {.val {unique(no_bolus$simple_generic_name)}}), so their dose counts are not used. This happens when there is no mg or volume row to fit against, or the drug has no entry in {.arg bolus_candidates}.")
+      }
+
+      # Number of doses x mg per dose = mg.
       flowsheet_df <- flowsheet_df%>%
       mutate(cumulative_value = case_when(
-        flowsheet_type == "doses_given" ~ cumulative_value / mg_per_dose,
+        flowsheet_type == "doses_given" ~ cumulative_value * mg_per_dose,
         .default = cumulative_value
       ))
 
@@ -335,6 +384,8 @@ proccess_pca_data <- function(pca_data,
       ) %>%
       ungroup()
 
+    result <- bind_rows(mutate(result, delivery = "PCA"), pca_nca_hourly(nca_df))
+
 
     if(verbose){
       cli::cli_progress_done()
@@ -344,14 +395,7 @@ proccess_pca_data <- function(pca_data,
       )}
 
 
-    result <- result %>%
-      left_join(dictionary_equivelence %>%
-                  filter(route_simple == "Parenteral"),
-                join_by(simple_generic_name == opioid_name)) %>%
-      mutate(
-        cumulative_sum_ome = cumulative_sum *equivelence,
-        binned_value_ome = binned_value * equivelence
-      )
+    result <- pca_add_ome(result)
 
 
     if(verbose){cli::cli_progress_done()}
@@ -374,3 +418,49 @@ proccess_pca_data <- function(pca_data,
 
 
 
+
+# Internal helpers for proccess_pca_data() -----------------------------------
+
+# Default PCA bolus sizes to fit against, all in mg.
+pca_bolus_candidates_default <- tibble::tribble(
+  ~simple_generic_name,       ~mg_per_dose_candidate,
+  "morphine sulfate",         0.5,
+  "morphine sulfate",         1,
+  "morphine sulfate",         2,
+  "fentanyl",                 0.02,
+  "fentanyl",                 0.04,
+  "oxycodone hydrochloride",  0.5,
+  "oxycodone hydrochloride",  1,
+  "oxycodone hydrochloride",  1.5,
+  "oxycodone hydrochloride",  2
+)
+
+# flowsheet_type labels for NCA rows: the new label and two older spellings.
+pca_nca_types <- c("amount_given_nca", "doses_given_nca", "dose_given_nca")
+
+# NCA values are the amount given in each charting hour. Convert fentanyl
+# mcg -> mg, sum per hour, and take the running total as the cumulative sum.
+pca_nca_hourly <- function(nca_df) {
+  nca_df %>%
+    mutate(value = if_else(simple_generic_name == "fentanyl", value / 1000, value),
+           recorded_date = floor_date(recorded_date, "hour")) %>%
+    group_by(admission_csn, simple_generic_name, recorded_date) %>%
+    summarise(binned_value = sum(value), .groups = "drop") %>%
+    arrange(admission_csn, simple_generic_name, recorded_date) %>%
+    group_by(admission_csn, simple_generic_name) %>%
+    mutate(cumulative_sum = cumsum(binned_value)) %>%
+    ungroup() %>%
+    mutate(delivery = "NCA")
+}
+
+# Append parenteral OME columns.
+pca_add_ome <- function(result) {
+  result %>%
+    left_join(dictionary_equivelence %>%
+                filter(route_simple == "Parenteral"),
+              join_by(simple_generic_name == opioid_name)) %>%
+    mutate(
+      cumulative_sum_ome = cumulative_sum * equivelence,
+      binned_value_ome = binned_value * equivelence
+    )
+}
